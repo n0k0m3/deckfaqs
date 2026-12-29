@@ -46,6 +46,8 @@ const MAX_PAGES = 500;
 // Each websocket message has a 4 MB limit and non-ASCII text can take 4 bytes per character
 const CHUNK = 256 * 1024;
 const MAX_POLLING = 150;
+// A browser also loads about this many images of one site at a time
+const IMAGE_BATCH = 6;
 // Each request inside the GameFAQs tab, and each executeInTab round trip, has a time limit
 const FETCH_TIMEOUT_MS = 20_000;
 const EVAL_TIMEOUT_MS = 45_000;
@@ -189,8 +191,7 @@ const installCode = (rootPath: string) => `(() => {
         return ROOT + '/' + slug;
     }
     // A request that never answers would hold the whole download
-    async function get(url) {
-        const controller = new AbortController();
+    async function get(url, controller = new AbortController()) {
         const timer = setTimeout(() => controller.abort(), ${FETCH_TIMEOUT_MS});
         try {
             return await fetch(url, { credentials: 'include', signal: controller.signal });
@@ -223,23 +224,30 @@ const installCode = (rootPath: string) => `(() => {
             this.store.page = html;
             return { ok: true, length: html.length, links: [...links], images: [...images], toc: ol ? parseList(ol) : [] };
         },
-        async image(src) {
-            try {
-                const res = await get(src);
-                if (!res.ok) return { ok: false };
-                const blob = await res.blob();
-                if (!blob.type.startsWith('image/')) return { ok: false };
-                const url = await new Promise((resolve, reject) => {
-                    const reader = new FileReader();
-                    reader.onload = () => resolve(reader.result);
-                    reader.onerror = reject;
-                    reader.readAsDataURL(blob);
-                });
-                this.store.image = url;
-                return { ok: true, length: url.length };
-            } catch (e) {
-                return { ok: false };
-            }
+        // Fetches images side by side and stores their data URLs as one string. Returns the length of
+        // each: 0 if GameFAQs has no such image, -1 if the request failed and can work later.
+        async images(srcs) {
+            // A call that timed out can still have requests that use the network
+            this.controllers?.forEach((c) => c.abort());
+            const controllers = (this.controllers = srcs.map(() => new AbortController()));
+            const urls = await Promise.all(srcs.map(async (src, i) => {
+                try {
+                    const res = await get(src, controllers[i]);
+                    if (!res.ok) return res.status === 404 ? '' : undefined;
+                    const blob = await res.blob();
+                    if (!blob.type.startsWith('image/')) return '';
+                    return await new Promise((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onload = () => resolve(reader.result);
+                        reader.onerror = reject;
+                        reader.readAsDataURL(blob);
+                    });
+                } catch (e) {
+                    return undefined;
+                }
+            }));
+            if (this.controllers === controllers) this.store.images = urls.join('');
+            return urls.map((url) => url?.length ?? -1);
         },
         chunk(key, start, end) {
             return this.store[key].substring(start, end);
@@ -377,25 +385,43 @@ export const downloadGuide = async (
         }
 
         const images: Record<string, string> = {};
+        const srcs = [...imageSrcs];
+        let batch = IMAGE_BATCH;
         let index = 0;
-        for (const src of imageSrcs) {
+        while (index < srcs.length) {
             checkCancel();
             onProgress({
                 done: index,
-                total: imageSrcs.size,
-                label: `Image ${index + 1} of ${imageSrcs.size}`,
+                total: srcs.length,
+                label: `Image ${index + 1} of ${srcs.length}`,
             });
-            index++;
-            const info = await evalJsonInTab<{ ok: boolean; length: number }>(
+            const wanted = srcs.slice(index, index + batch);
+            const lengths = await evalJsonInTab<number[]>(
                 tab,
-                `window.__dfq.image(${JSON.stringify(src)})`
-            ).catch(() => ({ ok: false, length: 0 }));
-            // A missing image does not stop the download; the guide shows the online copy instead
-            if (!info.ok) continue;
-            const dataUrl = await pullFromTab(tab, 'image', info.length);
-            const file = `${index}.${extensionFor(dataUrl)}`;
-            await writeAll(id, `images/${file}`, dataUrl);
-            images[src] = file;
+                `window.__dfq.images(${JSON.stringify(wanted)})`
+            ).catch(() => wanted.map(() => -1));
+            // A slow network or a rate limit can fail requests that work one at a time
+            if (batch > 1 && lengths.includes(-1)) {
+                batch = 1;
+                continue;
+            }
+            const found = lengths.map((length) => Math.max(length, 0));
+            const dataUrls = await pullFromTab(
+                tab,
+                'images',
+                found.reduce((sum, length) => sum + length, 0)
+            );
+            let start = 0;
+            for (const [i, src] of wanted.entries()) {
+                index++;
+                // A missing image does not stop the download; the guide shows the online copy instead
+                if (!found[i]) continue;
+                const dataUrl = dataUrls.substring(start, start + found[i]);
+                start += found[i];
+                const file = `${index}.${extensionFor(dataUrl)}`;
+                await writeAll(id, `images/${file}`, dataUrl);
+                images[src] = file;
+            }
         }
 
         forgetOfflineGuide(id);
